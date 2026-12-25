@@ -59,6 +59,65 @@ additional_prompt = ""
 language = "en"
 watermark = "@vireel_studio"
 
+
+def escape_drawtext(text):
+    """Escape characters that are special inside FFmpeg drawtext=text='...'."""
+    if text is None:
+        return ""
+    return (
+        str(text)
+        .replace("\\", "\\\\")
+        .replace(":", "\\:")
+        .replace("'", "\\'")
+    )
+
+
+def resolve_watermark(alert_doc=None, mongo_uri=None, fallback="@vireel_studio"):
+    """Resolve the video watermark from MongoDB viral_clip_radar.settings (_id="app").
+
+    Priority:
+      1. account_watermarks[account_name]
+      2. account_watermarks[niche_id]
+      3. default_watermark (if non-empty)
+      4. fallback
+    Returns fallback gracefully when the URI is missing or the DB query fails.
+    """
+    alert_doc = alert_doc or {}
+    account_name = alert_doc.get("account_name") or ""
+    niche_id = alert_doc.get("niche_id") or ""
+
+    settings = None
+    uri = mongo_uri if mongo_uri is not None else globals().get("MONGODB_URI", "")
+    if uri:
+        try:
+            import pymongo
+            client = pymongo.MongoClient(uri, serverSelectionTimeoutMS=8000)
+            try:
+                settings = client["viral_clip_radar"]["settings"].find_one({"_id": "app"})
+            finally:
+                client.close()
+        except Exception as e:
+            print(f"⚠️ Failed to load watermark settings from MongoDB: {e}")
+            settings = None
+    else:
+        print("ℹ️ MONGODB_URI not set; using fallback watermark resolution.")
+
+    if not isinstance(settings, dict):
+        settings = {}
+
+    account_watermarks = settings.get("account_watermarks") or {}
+    if isinstance(account_watermarks, dict):
+        if account_name and account_watermarks.get(account_name):
+            return account_watermarks[account_name]
+        if niche_id and account_watermarks.get(niche_id):
+            return account_watermarks[niche_id]
+
+    default_watermark = settings.get("default_watermark")
+    if default_watermark:
+        return default_watermark
+
+    return fallback
+
 !curl -sL "https://hello.annas685.workers.dev/?key=MySecretPass" -o yt_cookie.txt
 
 import os
@@ -534,6 +593,8 @@ if SOURCE_MODE == "radar_db":
 
             if candidate:
                 current_alert_doc = candidate
+                watermark = resolve_watermark(current_alert_doc, MONGODB_URI)
+                print(f"💧 Resolved watermark: {watermark}")
                 YOUTUBE_URL = candidate.get("url") or f"https://www.youtube.com/watch?v={candidate.get('video_id')}"
                 SOURCE_TYPE = "youtube"
                 language = candidate.get("language", None)  # None allows Whisper to auto-detect ID / EN
@@ -911,6 +972,381 @@ print("Transcription JSON successfully updated to match OpenAI Whisper format!")
 import json
 import math
 
+# ---------------------------------------------------------------------------
+# Sentence-level regrouping + boundary helpers
+# ---------------------------------------------------------------------------
+TERMINAL_PUNCTUATION_CHARS = '.?!…'
+SENTENCE_SILENCE_GAP = 0.7       # Break a sentence at a silence >= 0.7s
+SENTENCE_SOFT_MAX_DURATION = 18.0  # Prefer breaking after 18s when there is a pause
+SENTENCE_SOFT_PAUSE = 0.35       # Minimum pause to break a >= 18s sentence
+SENTENCE_HARD_MAX_DURATION = 25.0  # Never let a sentence segment exceed 25s
+HANGING_EXTRA_GAP = 0.6          # Do not bridge a silence >= 0.6s in guardrails
+HANGING_MAX_EXTRA_SEGMENTS = 2
+HANGING_MAX_EXTRA_SECONDS = 8.0
+SHORT_PREVIOUS_SEGMENT = 4.0
+HANGING_CONNECTORS = {
+    'tapi', 'kalau', 'karena', 'yang', 'dan', 'atau', 'misalnya',
+    'udah', 'sudah', 'jadi', 'terus', 'soalnya', 'kayak',
+    'so', 'but', 'and', 'because', 'that', 'if', 'when', 'then',
+}
+
+
+def _strip_trailing_closers(text):
+    return str(text).strip().rstrip('"\'”’)]}')
+
+
+def ends_with_terminal_punctuation(text):
+    stripped = _strip_trailing_closers(text)
+    return bool(stripped) and stripped[-1] in TERMINAL_PUNCTUATION_CHARS
+
+
+def ends_with_hanging_connector(text):
+    words = re.findall(r"[^\W_]+", str(text).lower(), flags=re.UNICODE)
+    return bool(words) and words[-1] in HANGING_CONNECTORS
+
+
+def starts_with_lowercase_continuation(text):
+    stripped = str(text).lstrip().lstrip('"\'“”‘’([{')
+    if not stripped:
+        return False
+    first = stripped[0]
+    return first.isalpha() and first.islower()
+
+
+def _join_word_texts(word_texts):
+    parts = []
+    for raw_text in word_texts:
+        word = str(raw_text).strip()
+        if not word:
+            continue
+        if not parts:
+            parts.append(word)
+        elif word[0] in '.,!?;:%)]}…"\'”’':
+            parts[-1] = parts[-1] + word
+        else:
+            parts.append(word)
+    return re.sub(r'\s+', ' ', ' '.join(parts)).strip()
+
+
+def _split_text_into_sentence_pieces(text):
+    """Fallback splitter used only when WhisperX word timestamps are absent."""
+    text = str(text).strip()
+    if not text:
+        return []
+    pieces = re.findall(r'[^.!?…]+(?:[.!?…]+["\'”’)\]]*)?|[.!?…]+["\'”’)\]]*', text)
+    cleaned = [p.strip() for p in pieces if p and p.strip()]
+    return cleaned or [text]
+
+
+def _build_transcription_tokens(raw_transcription):
+    tokens = []
+    for segment in raw_transcription.get('segments', []):
+        seg_start = segment.get('start')
+        seg_end = segment.get('end')
+        seg_text = str(segment.get('text', '')).strip()
+        words = segment.get('words') or []
+
+        real_words = []
+        for word in words:
+            if not isinstance(word, dict):
+                continue
+            word_text = word.get('word', word.get('text', ''))
+            word_start = word.get('start')
+            word_end = word.get('end')
+            if word_start is None or word_end is None or not str(word_text).strip():
+                continue
+            real_words.append((word, str(word_text).strip(), float(word_start), float(word_end)))
+
+        if real_words:
+            for word, word_text, word_start, word_end in real_words:
+                tokens.append({
+                    'word': word_text,
+                    'start': word_start,
+                    'end': word_end,
+                    'is_word': True,
+                    'raw': word,
+                })
+        elif seg_text and seg_start is not None and seg_end is not None:
+            # No word timestamps: split the segment text by sentence punctuation and
+            # distribute the original segment duration proportionally by text length.
+            pieces = _split_text_into_sentence_pieces(seg_text)
+            total_chars = sum(len(piece) for piece in pieces) or 1
+            seg_duration = float(seg_end) - float(seg_start)
+            cursor = float(seg_start)
+            for piece_idx, piece in enumerate(pieces):
+                if piece_idx < len(pieces) - 1:
+                    piece_end = cursor + seg_duration * (len(piece) / total_chars)
+                else:
+                    piece_end = float(seg_end)
+                tokens.append({
+                    'word': piece,
+                    'start': cursor,
+                    'end': piece_end,
+                    'is_word': False,
+                    'raw': None,
+                })
+                cursor = piece_end
+    return tokens
+
+
+def build_sentence_segments(raw_transcription):
+    """Regroup WhisperX segments/words into complete sentence-level segments.
+
+    Returns a list of dicts with: id, start, end, text, words.
+    The source raw_transcription is never modified.
+    """
+    tokens = _build_transcription_tokens(raw_transcription)
+    sentence_groups = []
+    current = []
+
+    def finalize_current():
+        if not current:
+            return
+        words_out = [dict(token['raw']) for token in current
+                     if token.get('is_word') and token.get('raw') is not None]
+        sentence_groups.append({
+            'start': current[0]['start'],
+            'end': current[-1]['end'],
+            'text': _join_word_texts([token['word'] for token in current]),
+            'words': words_out,
+        })
+        current.clear()
+
+    for token in tokens:
+        if current:
+            previous = current[-1]
+            gap = token['start'] - previous['end']
+            current_start = current[0]['start']
+            current_end = previous['end']
+
+            # 1) Sentence ended at a clear silence gap.
+            if gap >= SENTENCE_SILENCE_GAP:
+                finalize_current()
+            # 2) Hard cap at 25 seconds (break before the token that would exceed it).
+            elif token['end'] - current_start > SENTENCE_HARD_MAX_DURATION:
+                finalize_current()
+            # 3) Soft cap at 18 seconds, but only at a pause >= 0.35s.
+            elif (current_end - current_start) >= SENTENCE_SOFT_MAX_DURATION and gap >= SENTENCE_SOFT_PAUSE:
+                finalize_current()
+            # 4) Existing group already at the hard cap.
+            elif (current_end - current_start) >= SENTENCE_HARD_MAX_DURATION:
+                finalize_current()
+
+        current.append(token)
+
+        # 5) Terminal punctuation closes the sentence immediately.
+        if ends_with_terminal_punctuation(token['word']):
+            finalize_current()
+
+    finalize_current()
+
+    sentence_segments = []
+    for idx, group in enumerate(sentence_groups):
+        sentence_segments.append({
+            'id': idx,
+            'start': group['start'],
+            'end': group['end'],
+            'text': group['text'],
+            'words': group['words'],
+        })
+    return sentence_segments
+
+
+def build_segment_map(sentence_segments):
+    """Map sentence-level IDs to segment data plus adjacent word boundaries."""
+    all_words = []
+    word_ranges = {}
+    for idx, seg in enumerate(sentence_segments):
+        sid = seg.get('id', idx)
+        valid_words = [
+            w for w in (seg.get('words') or [])
+            if isinstance(w, dict) and w.get('start') is not None and w.get('end') is not None
+        ]
+        if valid_words:
+            first_word_idx = len(all_words)
+            all_words.extend(valid_words)
+            word_ranges[sid] = (first_word_idx, len(all_words) - 1)
+        else:
+            word_ranges[sid] = None
+
+    segment_map = {}
+    for idx, seg in enumerate(sentence_segments):
+        sid = seg.get('id', idx)
+        valid_words = [
+            w for w in (seg.get('words') or [])
+            if isinstance(w, dict) and w.get('start') is not None and w.get('end') is not None
+        ]
+        prev_word_end = None
+        next_word_start = None
+        word_range = word_ranges.get(sid)
+        if valid_words and word_range:
+            first_word_idx, last_word_idx = word_range
+            if first_word_idx > 0:
+                prev_word_end = all_words[first_word_idx - 1]['end']
+            if last_word_idx + 1 < len(all_words):
+                next_word_start = all_words[last_word_idx + 1]['start']
+
+        segment_map[sid] = {
+            'id': sid,
+            'start': seg['start'],
+            'end': seg['end'],
+            'text': seg.get('text', ''),
+            'words': valid_words,
+            'prev_word_end': prev_word_end,
+            'next_word_start': next_word_start,
+        }
+    return segment_map
+
+
+def apply_hanging_sentence_guardrail(selected_segments, segments_map, sentence_segments):
+    """Extend/shrink contiguous selected segment blocks at sentence boundaries."""
+    if not selected_segments:
+        return []
+
+    ordered_ids = [seg.get('id', idx) for idx, seg in enumerate(sentence_segments)]
+    id_to_index = {sid: idx for idx, sid in enumerate(ordered_ids)}
+
+    # Deduplicate selected segments while preserving their data, then sort by time.
+    deduped = {}
+    for seg in selected_segments:
+        if not seg:
+            continue
+        sid = seg.get('id', (round(seg.get('start', 0.0), 3), round(seg.get('end', 0.0), 3)))
+        if sid not in deduped:
+            deduped[sid] = seg
+    sorted_selected = sorted(deduped.values(), key=lambda s: (s['start'], s['end']))
+
+    # Group into contiguous blocks (no silence gap >= 0.6s between selected segments).
+    blocks = []
+    for seg in sorted_selected:
+        if blocks and seg['start'] <= blocks[-1][-1]['end'] + HANGING_EXTRA_GAP:
+            blocks[-1].append(seg)
+        else:
+            blocks.append([seg])
+
+    result = []
+    used_ids = set()
+    for block in blocks:
+        # Start guardrail: prepend a short, non-terminated preceding fragment when
+        # this block begins with a lowercase continuation/connector.
+        first = block[0]
+        if starts_with_lowercase_continuation(first.get('text', '')):
+            first_idx = id_to_index.get(first.get('id'))
+            if first_idx is not None and first_idx > 0:
+                prev_id = ordered_ids[first_idx - 1]
+                prev_seg = segments_map.get(prev_id)
+                if (prev_seg is not None and prev_id not in used_ids
+                        and (prev_seg['end'] - prev_seg['start']) <= SHORT_PREVIOUS_SEGMENT
+                        and not ends_with_terminal_punctuation(prev_seg.get('text', ''))):
+                    block.insert(0, prev_seg)
+
+        # End guardrail: extend by up to 2 adjacent sentence segments (max +8s)
+        # until terminal punctuation or a >= 0.6s silence gap.
+        original_block_end = block[-1]['end']
+        added = 0
+        while block and added < HANGING_MAX_EXTRA_SEGMENTS:
+            last = block[-1]
+            last_text = last.get('text', '')
+            if ends_with_terminal_punctuation(last_text) and not ends_with_hanging_connector(last_text):
+                break
+            last_idx = id_to_index.get(last.get('id'))
+            if last_idx is None or last_idx + 1 >= len(ordered_ids):
+                break
+            next_id = ordered_ids[last_idx + 1]
+            next_seg = segments_map.get(next_id)
+            if next_seg is None:
+                break
+            if next_seg['start'] - last['end'] >= HANGING_EXTRA_GAP:
+                break
+            if next_seg['end'] - original_block_end > HANGING_MAX_EXTRA_SECONDS + 1e-9:
+                break
+            block.append(next_seg)
+            added += 1
+
+        for seg in block:
+            sid = seg.get('id')
+            if sid in used_ids:
+                continue
+            used_ids.add(sid)
+            result.append(seg)
+
+    result.sort(key=lambda s: (s['start'], s['end']))
+    return result
+
+
+def snap_segment_interval(seg):
+    """Snap a segment interval to word boundaries, falling back to padding."""
+    words = [
+        w for w in (seg.get('words') or [])
+        if isinstance(w, dict) and w.get('start') is not None and w.get('end') is not None
+    ]
+    if words:
+        first_word_start = words[0]['start']
+        last_word_end = words[-1]['end']
+        prev_word_end = seg.get('prev_word_end')
+        next_word_start = seg.get('next_word_start')
+
+        if prev_word_end is not None:
+            start = max(0.0, prev_word_end + 0.02, first_word_start - 0.15)
+        else:
+            start = max(0.0, first_word_start - 0.15)
+
+        if next_word_start is not None:
+            end = min(next_word_start - 0.02, last_word_end + 0.25)
+        else:
+            end = last_word_end + 0.25
+        return start, end
+
+    return max(0.0, seg['start'] - PADDING_DURATION), seg['end'] + PADDING_DURATION
+
+
+def build_clip_intervals(resolved_segments, segments_map, sentence_segments):
+    """Apply hanging-sentence guardrails, word snapping, and interval merging."""
+    if not resolved_segments:
+        return []
+
+    selected_segments = apply_hanging_sentence_guardrail(
+        resolved_segments, segments_map, sentence_segments
+    )
+
+    snapped_intervals = []
+    seen_segment_ids = set()
+    for seg in sorted(selected_segments, key=lambda s: (s['start'], s['end'])):
+        sid = seg.get('id')
+        if sid in seen_segment_ids:
+            continue
+        seen_segment_ids.add(sid)
+        snapped_start, snapped_end = snap_segment_interval(seg)
+        snapped_intervals.append({
+            'start': snapped_start,
+            'end': snapped_end,
+            'segment': seg,
+        })
+
+    if not snapped_intervals:
+        return []
+
+    snapped_intervals.sort(key=lambda x: (x['start'], x['end']))
+
+    merged_intervals = []
+    current_start = snapped_intervals[0]['start']
+    current_end = snapped_intervals[0]['end']
+
+    for interval in snapped_intervals[1:]:
+        interval_start = interval['start']
+        interval_end = interval['end']
+
+        if interval_start <= current_end + MIN_GAP_TO_MERGE:
+            current_end = max(current_end, interval_end)
+        else:
+            merged_intervals.append({'start': round(current_start, 2), 'end': round(current_end, 2)})
+            current_start = interval_start
+            current_end = interval_end
+
+    merged_intervals.append({'start': round(current_start, 2), 'end': round(current_end, 2)})
+    return merged_intervals
+
+
 def format_transcription_for_ai(transcription_json_path):
     try:
         with open(transcription_json_path, 'r', encoding='utf-8') as f:
@@ -922,14 +1358,16 @@ def format_transcription_for_ai(transcription_json_path):
         print(f"Error: Could not decode JSON from {transcription_json_path}")
         return "", {}
 
+    # Regroup WhisperX segments into sentence-level units for accurate AI clipping.
+    # The on-disk WhisperX transcription is only read here and stays untouched.
+    sentence_segments = build_sentence_segments(raw_transcription)
+    segment_map = build_segment_map(sentence_segments)
     formatted_strings = []
-    segment_map = {}
 
-    segments = raw_transcription.get('segments', [])
-    print(f'total segments: {len(segments)}')
-    for idx, segment in enumerate(segments):
-        # Use existing 'id' if available (OpenAI Whisper), otherwise fallback to enumeration index (WhisperX)
-        segment_id = segment.get('id', idx)
+    print(f'total raw segments: {len(raw_transcription.get("segments", []))}')
+    print(f'total sentence segments: {len(sentence_segments)}')
+    for segment in sentence_segments:
+        segment_id = segment['id']
         start_time = segment.get('start')
         end_time = segment.get('end')
         text = segment.get('text', '').strip()
@@ -939,12 +1377,6 @@ def format_transcription_for_ai(transcription_json_path):
             simplified_end = math.ceil(end_time)
             formatted_str = f"[{segment_id}] ({simplified_start}-{simplified_end}s) {text}"
             formatted_strings.append(formatted_str)
-
-            segment_map[segment_id] = {
-                'start': start_time,
-                'end': end_time,
-                'text': text
-            }
         else:
             print(f"Warning: Skipping malformed segment: {segment}")
 
@@ -1470,19 +1902,27 @@ MIN_GAP_TO_MERGE = 1.0  # Merge segments if the gap between them is less than th
 with open(transcription_json_path, 'r', encoding='utf-8') as f:
     full_transcription = json.load(f)
 
-# Helper map: segment_id -> segment data
-segments_map = {seg.get('id', idx): seg for idx, seg in enumerate(full_transcription.get('segments', []))}
+# Regroup the untouched WhisperX segments into the same sentence-level IDs sent to Gemini.
+# This must match format_transcription_for_ai so resolved IDs stay 100% compatible.
+sentence_segments = build_sentence_segments(full_transcription)
+segments_map = build_segment_map(sentence_segments)
 
 # Timestamp fallback helper: if segment_id was written as seconds (e.g. 1865) instead of ID (e.g. 734)
 def resolve_segment(sid):
     if sid in segments_map:
         return segments_map[sid]
-    # Check if sid is an integer/float timestamp matching a segment range
+    try:
+        sid_int = int(sid)
+        if sid_int in segments_map:
+            return segments_map[sid_int]
+    except (TypeError, ValueError):
+        pass
+    # Check if sid is an integer/float timestamp matching a sentence segment range
     try:
         t = float(sid)
-        for s in full_transcription.get('segments', []):
+        for s in sentence_segments:
             if s['start'] <= t <= s['end']:
-                return s
+                return segments_map.get(s.get('id'), s)
     except Exception:
         pass
     return None
@@ -1519,37 +1959,25 @@ for clip_idx, clip in enumerate(candidates_to_process):
         print(f"[-] Warning: '{clip_title}' has an empty 'final_clip_sequence'. Skipping.")
         continue
 
-    # 1. Resolve raw sequence into raw timestamp intervals
-    raw_intervals = []
+    # 1. Resolve raw sequence into sentence-level segments
+    selected_segments = []
     for sid in raw_segment_ids:
         seg = resolve_segment(sid)
         if seg:
-            raw_intervals.append({"start": seg["start"], "end": seg["end"]})
+            selected_segments.append(seg)
 
-    if not raw_intervals:
+    if not selected_segments:
         print(f"[-] Warning: No valid timestamps found for '{clip_title}'. Skipping.")
         continue
 
-    # 2. Sort intervals by start time
-    raw_intervals.sort(key=lambda x: x["start"])
+    # 2-4. Guardrail + word-level snapping + merge (falls back to PADDING_DURATION when words are missing)
+    merged_intervals = build_clip_intervals(
+        selected_segments, segments_map, sentence_segments
+    )
 
-    # 3. Merge overlapping or near-consecutive intervals and apply padding
-    merged_intervals = []
-    current_start = max(0.0, raw_intervals[0]["start"] - PADDING_DURATION)
-    current_end = raw_intervals[0]["end"] + PADDING_DURATION
-
-    for interval in raw_intervals[1:]:
-        interval_start = max(0.0, interval["start"] - PADDING_DURATION)
-        interval_end = interval["end"] + PADDING_DURATION
-
-        if interval_start <= current_end + MIN_GAP_TO_MERGE:
-            current_end = max(current_end, interval_end)
-        else:
-            merged_intervals.append({"start": round(current_start, 2), "end": round(current_end, 2)})
-            current_start = interval_start
-            current_end = interval_end
-
-    merged_intervals.append({"start": round(current_start, 2), "end": round(current_end, 2)})
+    if not merged_intervals:
+        print(f"[-] Warning: No valid intervals produced for '{clip_title}'. Skipping.")
+        continue
 
     # Calculate total duration across all segments in this clip
     total_clip_duration = sum(interval["end"] - interval["start"] for interval in merged_intervals)
@@ -2630,16 +3058,73 @@ else:
 
 !ls -al /usr/local/share/fonts/
 
-!wget -O THEBOLDFONT-FREEVERSION.ttf "https://github.com/annas-dev-685/Content-Font/raw/refs/heads/main/THEBOLDFONT-FREEVERSION.ttf"
+THEBOLDFONT_FREE_URL = "https://github.com/annas-dev-685/Content-Font/raw/refs/heads/main/THEBOLDFONT-FREEVERSION.ttf"
+THEBOLDFONT_FREE_FILENAME = "THEBOLDFONT-FREEVERSION.ttf"
+THEBOLDFONT_FALLBACK_FILENAME = "TheBoldFont.ttf"
+
+def download_font_with_retries(url, destination, retries=3, timeout=30, min_bytes=1000):
+    """Download a font with retries and backoff.
+
+    Only writes to `destination` when the response is HTTP 200 and its body is
+    larger than `min_bytes`; returns True on success, False otherwise.
+    """
+    import time
+
+    for attempt in range(1, retries + 1):
+        try:
+            response = requests.get(url, timeout=timeout)
+            if response.status_code == 200:
+                content = response.content
+                if content and len(content) > min_bytes:
+                    with open(destination, "wb") as f:
+                        f.write(content)
+                    print(f"Downloaded {destination} ({len(content)} bytes)")
+                    return True
+                print(f"Warning: {destination} returned an empty or too small body ({len(content)} bytes) on attempt {attempt}/{retries}.")
+            else:
+                print(f"Warning: {destination} returned HTTP {response.status_code} on attempt {attempt}/{retries}.")
+        except requests.exceptions.RequestException as e:
+            print(f"Warning: {destination} download error on attempt {attempt}/{retries}: {e}")
+
+        if attempt < retries:
+            backoff = 2 ** (attempt - 1)  # 1s, 2s
+            print(f"Retrying {destination} in {backoff}s...")
+            time.sleep(backoff)
+
+    return False
+
+theboldfont_filename = None
+if download_font_with_retries(THEBOLDFONT_FREE_URL, THEBOLDFONT_FREE_FILENAME):
+    theboldfont_filename = THEBOLDFONT_FREE_FILENAME
+else:
+    print(f"Warning: could not download {THEBOLDFONT_FREE_FILENAME}; falling back to {THEBOLDFONT_FALLBACK_FILENAME} if present.")
+    if os.path.exists(THEBOLDFONT_FALLBACK_FILENAME) and os.path.getsize(THEBOLDFONT_FALLBACK_FILENAME) > 1000:
+        theboldfont_filename = THEBOLDFONT_FALLBACK_FILENAME
+        print(f"Using fallback font {theboldfont_filename}.")
+    else:
+        print(f"Warning: fallback font {THEBOLDFONT_FALLBACK_FILENAME} is missing or empty; skipping font inspection.")
 
 from fontTools.ttLib import TTFont
 
 font_path = '/content/'
-font = TTFont(f"{font_path}THEBOLDFONT-FREEVERSION.ttf")
-for record in font["name"].names:
-    # print(record)
-    if record.nameID in (1, 4, 6):  # family, full name, postscript name
-        print(record.nameID, record.toUnicode())
+font_candidate = None
+if theboldfont_filename:
+    for candidate in (f"{font_path}{theboldfont_filename}", theboldfont_filename):
+        if os.path.exists(candidate) and os.path.getsize(candidate) > 1000:
+            font_candidate = candidate
+            break
+
+if font_candidate is None:
+    print("Warning: no usable font file found; skipping font inspection.")
+else:
+    try:
+        font = TTFont(font_candidate)
+        for record in font["name"].names:
+            # print(record)
+            if record.nameID in (1, 4, 6):  # family, full name, postscript name
+                print(record.nameID, record.toUnicode())
+    except Exception as e:
+        print(f"Warning: font inspection failed for {font_candidate}: {e}")
 
 import os
 import json
@@ -2747,7 +3232,7 @@ def burn_subtitles(video_input, ass_path, video_output):
     safe_ass_path = ass_path.replace(':', '\\\\:')
     vf = [
         f"subtitles={safe_ass_path}:fontsdir={font_path}",
-        f"drawtext=text='{watermark}':fontsize=25:fontcolor=white@0.5:x=(w-tw)/2:y=h-th-110", #watermark
+        f"drawtext=text='{escape_drawtext(watermark)}':fontsize=25:fontcolor=white@0.5:x=(w-tw)/2:y=h-th-110", #watermark
         # "eq=contrast=1.05:saturation=1.05,colorbalance=rm=0.03:bm=-0.03", #color grading
         "colorbalance=rs=-0.1:gs=0.0:bs=0.15:rm=-0.05:bm=0.1:rh=-0.02:bh=0.05, eq=contrast=1.05:saturation=1.05:gamma=1.02", #blue-ish color grad
     ]
