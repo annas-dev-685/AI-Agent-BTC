@@ -1208,14 +1208,14 @@ def build_segment_map(sentence_segments):
 
 
 def apply_hanging_sentence_guardrail(selected_segments, segments_map, sentence_segments):
-    """Extend/shrink contiguous selected segment blocks at sentence boundaries."""
+    """Extend/shrink contiguous forward segment blocks while preserving playback order."""
     if not selected_segments:
         return []
 
     ordered_ids = [seg.get('id', idx) for idx, seg in enumerate(sentence_segments)]
     id_to_index = {sid: idx for idx, sid in enumerate(ordered_ids)}
 
-    # Deduplicate selected segments while preserving their data, then sort by time.
+    # Deduplicate selected segments in sequence order (keep first occurrence).
     deduped = {}
     for seg in selected_segments:
         if not seg:
@@ -1223,12 +1223,16 @@ def apply_hanging_sentence_guardrail(selected_segments, segments_map, sentence_s
         sid = seg.get('id', (round(seg.get('start', 0.0), 3), round(seg.get('end', 0.0), 3)))
         if sid not in deduped:
             deduped[sid] = seg
-    sorted_selected = sorted(deduped.values(), key=lambda s: (s['start'], s['end']))
+    ordered_selected = list(deduped.values())
 
-    # Group into contiguous blocks (no silence gap >= 0.6s between selected segments).
+    # Group into contiguous forward blocks (never merge across backward time jumps).
     blocks = []
-    for seg in sorted_selected:
-        if blocks and seg['start'] <= blocks[-1][-1]['end'] + HANGING_EXTRA_GAP:
+    for seg in ordered_selected:
+        if (
+            blocks
+            and seg['start'] >= blocks[-1][-1]['start']
+            and seg['start'] <= blocks[-1][-1]['end'] + HANGING_EXTRA_GAP
+        ):
             blocks[-1].append(seg)
         else:
             blocks.append([seg])
@@ -1265,6 +1269,8 @@ def apply_hanging_sentence_guardrail(selected_segments, segments_map, sentence_s
             next_seg = segments_map.get(next_id)
             if next_seg is None:
                 break
+            if next_id in used_ids:
+                break
             if next_seg['start'] - last['end'] >= HANGING_EXTRA_GAP:
                 break
             if next_seg['end'] - original_block_end > HANGING_MAX_EXTRA_SECONDS + 1e-9:
@@ -1273,13 +1279,12 @@ def apply_hanging_sentence_guardrail(selected_segments, segments_map, sentence_s
             added += 1
 
         for seg in block:
-            sid = seg.get('id')
+            sid = seg.get('id', (round(seg.get('start', 0.0), 3), round(seg.get('end', 0.0), 3)))
             if sid in used_ids:
                 continue
             used_ids.add(sid)
             result.append(seg)
 
-    result.sort(key=lambda s: (s['start'], s['end']))
     return result
 
 
@@ -1310,7 +1315,7 @@ def snap_segment_interval(seg):
 
 
 def build_clip_intervals(resolved_segments, segments_map, sentence_segments):
-    """Apply hanging-sentence guardrails, word snapping, and interval merging."""
+    """Apply hanging-sentence guardrails, word snapping, and forward-only block merging."""
     if not resolved_segments:
         return []
 
@@ -1320,8 +1325,8 @@ def build_clip_intervals(resolved_segments, segments_map, sentence_segments):
 
     snapped_intervals = []
     seen_segment_ids = set()
-    for seg in sorted(selected_segments, key=lambda s: (s['start'], s['end'])):
-        sid = seg.get('id')
+    for seg in selected_segments:
+        sid = seg.get('id', (round(seg.get('start', 0.0), 3), round(seg.get('end', 0.0), 3)))
         if sid in seen_segment_ids:
             continue
         seen_segment_ids.add(sid)
@@ -1335,8 +1340,6 @@ def build_clip_intervals(resolved_segments, segments_map, sentence_segments):
     if not snapped_intervals:
         return []
 
-    snapped_intervals.sort(key=lambda x: (x['start'], x['end']))
-
     merged_intervals = []
     current_start = snapped_intervals[0]['start']
     current_end = snapped_intervals[0]['end']
@@ -1345,7 +1348,7 @@ def build_clip_intervals(resolved_segments, segments_map, sentence_segments):
         interval_start = interval['start']
         interval_end = interval['end']
 
-        if interval_start <= current_end + MIN_GAP_TO_MERGE:
+        if interval_start >= current_start and interval_start <= current_end + MIN_GAP_TO_MERGE:
             current_end = max(current_end, interval_end)
         else:
             merged_intervals.append({'start': round(current_start, 2), 'end': round(current_end, 2)})
@@ -2322,6 +2325,34 @@ def prepare_segment_sources(clips_data, video_path, output_dir, source_type="loc
 
     return segment_sources, video_path
 
+AUDIO_FADE_SECONDS = 0.025
+
+
+def build_audio_fade_filter(seg_start, seg_end, fade_sec=AUDIO_FADE_SECONDS):
+    """Build ffmpeg afade filter string for smoothing multi-segment audio joins."""
+    dur = max(0.0, float(seg_end) - float(seg_start))
+    fade_out_start = max(0.0, dur - fade_sec)
+    return f"afade=t=in:st=0:d={fade_sec:.3f},afade=t=out:st={fade_out_start:.3f}:d={fade_sec:.3f}"
+
+
+def build_segment_ffmpeg_cmd(seg_video_path, seg_start, seg_end, output_file, use_nvenc=False, apply_audio_fade=False, fade_sec=AUDIO_FADE_SECONDS):
+    """Build ffmpeg command for extracting a clip segment, with optional audio fade-in/out."""
+    cmd = [
+        "ffmpeg", "-y",
+        "-ss", str(seg_start),
+        "-to", str(seg_end),
+        "-i", seg_video_path,
+    ]
+    if use_nvenc:
+        cmd += ["-c:v", "h264_nvenc", "-cq", "23", "-preset", "p4", "-pix_fmt", "yuv420p"]
+    else:
+        cmd += ["-c:v", "libx264", "-crf", "22", "-preset", "veryfast"]
+    if apply_audio_fade:
+        cmd += ["-af", build_audio_fade_filter(seg_start, seg_end, fade_sec=fade_sec)]
+    cmd += ["-c:a", "aac", output_file]
+    return cmd
+
+
 def process_clips(json_path, video_path, output_dir="output", force_cpu=False, segment_sources=None):
     output_files = []
     gpu_available = check_gpu()
@@ -2433,38 +2464,23 @@ def process_clips(json_path, video_path, output_dir="output", force_cpu=False, s
                     seg_video_path, seg_start, seg_end = video_path, raw_start, raw_end
 
                 if use_nvenc:
-                    seg_cmd = [
-                        "ffmpeg", "-y",
-                        "-ss", str(seg_start),
-                        "-to", str(seg_end),
-                        "-i", seg_video_path,
-                        "-c:v", "h264_nvenc", "-cq", "23", "-preset", "p4", "-pix_fmt", "yuv420p",
-                        "-c:a", "aac",
-                        chunk_file
-                    ]
+                    seg_cmd = build_segment_ffmpeg_cmd(
+                        seg_video_path, seg_start, seg_end, chunk_file,
+                        use_nvenc=True, apply_audio_fade=True,
+                    )
                     res_seg = subprocess.run(seg_cmd, capture_output=True, text=True)
                     if res_seg.returncode != 0:
                         print(f"  [!] NVENC failed on segment {s_i}, falling back to libx264...")
-                        seg_cmd_cpu = [
-                            "ffmpeg", "-y",
-                            "-ss", str(seg_start),
-                            "-to", str(seg_end),
-                            "-i", seg_video_path,
-                            "-c:v", "libx264", "-crf", "22", "-preset", "veryfast",
-                            "-c:a", "aac",
-                            chunk_file
-                        ]
+                        seg_cmd_cpu = build_segment_ffmpeg_cmd(
+                            seg_video_path, seg_start, seg_end, chunk_file,
+                            use_nvenc=False, apply_audio_fade=True,
+                        )
                         res_seg = subprocess.run(seg_cmd_cpu, capture_output=True, text=True)
                 else:
-                    seg_cmd = [
-                        "ffmpeg", "-y",
-                        "-ss", str(seg_start),
-                        "-to", str(seg_end),
-                        "-i", seg_video_path,
-                        "-c:v", "libx264", "-crf", "22", "-preset", "veryfast",
-                        "-c:a", "aac",
-                        chunk_file
-                    ]
+                    seg_cmd = build_segment_ffmpeg_cmd(
+                        seg_video_path, seg_start, seg_end, chunk_file,
+                        use_nvenc=False, apply_audio_fade=True,
+                    )
                     res_seg = subprocess.run(seg_cmd, capture_output=True, text=True)
 
                 if res_seg.returncode != 0:
@@ -3467,6 +3483,63 @@ def get_words_for_clip(full_transcription, clip_segments):
 
     return clip_words
 
+
+def build_clip_transcript(clip_segments, full_transcription=None, sentence_segments=None):
+    """Build spoken transcript for a clip in final playback order."""
+    if not clip_segments:
+        return ""
+
+    parts = []
+    if full_transcription and isinstance(full_transcription, dict):
+        raw_segments = full_transcription.get("segments", []) or []
+        all_words = []
+        for segment in raw_segments:
+            for w in segment.get("words", []) or []:
+                if (
+                    isinstance(w, dict)
+                    and w.get("start") is not None
+                    and w.get("end") is not None
+                    and w.get("word")
+                ):
+                    all_words.append(w)
+
+        if all_words:
+            for seg in clip_segments:
+                seg_start = seg.get("start")
+                seg_end = seg.get("end")
+                if seg_start is None or seg_end is None:
+                    continue
+                for w in all_words:
+                    if w["start"] >= seg_start and w["end"] <= seg_end:
+                        tok = str(w["word"]).strip()
+                        if tok:
+                            parts.append(tok)
+        elif raw_segments:
+            for seg in clip_segments:
+                seg_start = seg.get("start")
+                seg_end = seg.get("end")
+                if seg_start is None or seg_end is None:
+                    continue
+                for s in raw_segments:
+                    if s.get("end", 0) > seg_start and s.get("start", 0) < seg_end:
+                        txt = str(s.get("text", "")).strip()
+                        if txt:
+                            parts.append(txt)
+
+    if not parts and sentence_segments:
+        for seg in clip_segments:
+            seg_start = seg.get("start")
+            seg_end = seg.get("end")
+            if seg_start is None or seg_end is None:
+                continue
+            for s in sentence_segments:
+                if s.get("end", 0) > seg_start and s.get("start", 0) < seg_end:
+                    txt = str(s.get("text", "")).strip()
+                    if txt:
+                        parts.append(txt)
+
+    return " ".join(" ".join(parts).split())
+
 def burn_subtitles(video_input, ass_path, video_output):
     # Escape colons in path for subtitles filter
     safe_ass_path = ass_path.replace(':', '\\\\:')
@@ -3755,6 +3828,11 @@ if 'current_alert_doc' in locals() and current_alert_doc and MONGODB_URI:
         links_map = ephemeral_links if 'ephemeral_links' in locals() else {}
         per_clip_meta = per_clip_metadata if 'per_clip_metadata' in locals() else {}
         thumb_links = thumbnail_links if 'thumbnail_links' in locals() else {}
+        src_transcription = (
+            full_transcription if 'full_transcription' in locals() and full_transcription
+            else (transcribe if 'transcribe' in locals() and transcribe else None)
+        )
+        src_sentence_segments = sentence_segments if 'sentence_segments' in locals() else None
 
         def _safe_name(t):
             if 'sanitize_filename' in globals():
@@ -3772,6 +3850,13 @@ if 'current_alert_doc' in locals() and current_alert_doc and MONGODB_URI:
 
             enriched_entry = dict(clip)
             enriched_entry["rendered_file"] = sub_fname if sub_fname in links_map else f"{safe_title}.mp4"
+            clip_transcript = build_clip_transcript(
+                clip.get("segments", []),
+                full_transcription=src_transcription,
+                sentence_segments=src_sentence_segments,
+            )
+            if clip_transcript:
+                enriched_entry["clip_transcript"] = clip_transcript
             if link_info:
                 enriched_entry["download_url"] = link_info.get("download_url")
                 enriched_entry["storage_provider"] = link_info.get("storage_provider")
