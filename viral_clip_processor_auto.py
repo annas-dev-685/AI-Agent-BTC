@@ -726,32 +726,38 @@ if SOURCE_TYPE == "youtube":
         os.makedirs(output_base_path, exist_ok=True)
 
 
-        ydl_opts = {
-            "format": "bestvideo[ext=mp4][height<=1080]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best/bestaudio",
-            "merge_output_format": "mp4",
+        ydl_audio_opts = {
+            "format": "bestaudio/best",
             "outtmpl": os.path.join(output_base_path, f"{video_title}.%(ext)s"),
             "writedescription": False,
             "writeinfojson": False,
             "writesubtitles": False,
-            "fixup": "detect_or_warn",
             "restrictfilenames": True,
             "trim_filenames": 200,
             "cookiefile": "yt_cookie.txt",
             "extractor_args": {
                 "youtube": ["player_client=android,web_safari,default"]
             },
+            "postprocessors": [
+                {
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": "mp3",
+                    "preferredquality": "192",
+                }
+            ],
         }
 
         print(
-            f"--- Downloading video '{video_title}' to {output_base_path}..."
+            f"--- Downloading audio only for '{video_title}' to {output_base_path}..."
         )
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        with yt_dlp.YoutubeDL(ydl_audio_opts) as ydl:
             ydl.download([url])
-        print("Download completed!")
+        print("Audio download completed!")
 
         video_file_path = os.path.join(
             output_base_path, f"{video_title}.mp4"
         )
+        youtube_video_url = url
 
     except Exception as e:
         print(f"Error: {e}")
@@ -821,7 +827,10 @@ def extract_audio(input_video, output_audio):
     except Exception as e:
         print(f"An unexpected error occurred: {e}")
 
-extract_audio(video_file_path, audio_file_path)
+if not os.path.exists(audio_file_path):
+    extract_audio(video_file_path, audio_file_path)
+else:
+    print(f"Audio already exists at {audio_file_path}, skipping extraction.")
 
 import os
 
@@ -2161,15 +2170,168 @@ def check_gpu():
     except subprocess.CalledProcessError:
         return False
 
-def process_clips(json_path, video_path, output_dir="output", force_cpu=False):
+_HAS_NVENC_CACHE = None
+
+def has_nvenc(force_refresh=False):
+    """Cached check: returns True if CUDA GPU is available and ffmpeg lists h264_nvenc."""
+    global _HAS_NVENC_CACHE
+    if _HAS_NVENC_CACHE is not None and not force_refresh:
+        return _HAS_NVENC_CACHE
+
+    result = False
+    try:
+        import torch
+        if torch.cuda.is_available():
+            proc = subprocess.run(
+                ["ffmpeg", "-hide_banner", "-encoders"],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            if proc.returncode == 0 and "h264_nvenc" in proc.stdout:
+                result = True
+    except Exception:
+        result = False
+
+    _HAS_NVENC_CACHE = result
+    return result
+
+def compute_section_range(start_sec, end_sec, pad=3.0):
+    """Return (dl_start, dl_end, rel_start, rel_end) for padded section downloading."""
+    start_f = float(start_sec)
+    end_f = float(end_sec)
+    dl_start = max(0.0, start_f - pad)
+    dl_end = max(dl_start, end_f + pad)
+    rel_start = start_f - dl_start
+    rel_end = end_f - dl_start
+    return dl_start, dl_end, rel_start, rel_end
+
+def _segment_key(start_sec, end_sec):
+    return (round(float(start_sec), 3), round(float(end_sec), 3))
+
+def download_youtube_section(url, start_sec, end_sec, output_path, cookiefile="yt_cookie.txt", pad=3.0):
+    """Download a padded [start-pad, end+pad] YouTube section to output_path.
+
+    Returns (success, rel_start, rel_end).
+    """
+    dl_start, dl_end, rel_start, rel_end = compute_section_range(start_sec, end_sec, pad=pad)
+    out_dir = os.path.dirname(output_path) or "."
+    os.makedirs(out_dir, exist_ok=True)
+    out_tmpl = os.path.splitext(output_path)[0] + ".%(ext)s"
+
+    ydl_section_opts = {
+        "format": "bestvideo[ext=mp4][height<=1080]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best/bestaudio",
+        "merge_output_format": "mp4",
+        "outtmpl": out_tmpl,
+        "download_ranges": yt_dlp.utils.download_range_func(None, [(dl_start, dl_end)]),
+        "force_keyframes_at_cuts": True,
+        "writedescription": False,
+        "writeinfojson": False,
+        "writesubtitles": False,
+        "fixup": "detect_or_warn",
+        "restrictfilenames": True,
+        "trim_filenames": 200,
+        "cookiefile": cookiefile,
+        "extractor_args": {
+            "youtube": ["player_client=android,web_safari,default"]
+        },
+    }
+
+    try:
+        with yt_dlp.YoutubeDL(ydl_section_opts) as ydl:
+            ydl.download([url])
+        if os.path.exists(output_path) and os.path.getsize(output_path) > 0:
+            return True, rel_start, rel_end
+        return False, rel_start, rel_end
+    except Exception as e:
+        print(f"  [!] Section download failed for [{dl_start:.2f}s, {dl_end:.2f}s]: {e}")
+        return False, rel_start, rel_end
+
+def download_full_youtube_video(url, output_dir, video_title, cookiefile="yt_cookie.txt"):
+    """Fallback: download the full YouTube MP4 once."""
+    os.makedirs(output_dir, exist_ok=True)
+    target_path = os.path.join(output_dir, f"{video_title}.mp4")
+    ydl_opts = {
+        "format": "bestvideo[ext=mp4][height<=1080]+bestaudio[ext=m4a]/bestvideo[height<=1080]+bestaudio/best/bestaudio",
+        "merge_output_format": "mp4",
+        "outtmpl": os.path.join(output_dir, f"{video_title}.%(ext)s"),
+        "writedescription": False,
+        "writeinfojson": False,
+        "writesubtitles": False,
+        "fixup": "detect_or_warn",
+        "restrictfilenames": True,
+        "trim_filenames": 200,
+        "cookiefile": cookiefile,
+        "extractor_args": {
+            "youtube": ["player_client=android,web_safari,default"]
+        },
+    }
+    print(f"--- Falling back to full video download for '{video_title}'...")
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        ydl.download([url])
+    print("Full video download completed!")
+    return target_path
+
+def prepare_segment_sources(clips_data, video_path, output_dir, source_type="local", youtube_url=None, video_title=None, pad=3.0):
+    """Prepare per-segment (path, start, end) mappings for deferred YouTube section fetching."""
+    segment_sources = {}
+    if source_type != "youtube" or not clips_data or not youtube_url:
+        return segment_sources, video_path
+
+    sections_dir = os.path.join(output_dir, "_temp_sections")
+    os.makedirs(sections_dir, exist_ok=True)
+    downloaded_ranges = {}
+    full_video_ready = os.path.exists(video_path)
+
+    for clip in clips_data:
+        for seg in clip.get("segments", []):
+            start_sec = seg.get("start")
+            end_sec = seg.get("end")
+            if start_sec is None or end_sec is None:
+                continue
+            key = _segment_key(start_sec, end_sec)
+            if key in segment_sources:
+                continue
+
+            if full_video_ready:
+                segment_sources[key] = (video_path, float(start_sec), float(end_sec))
+                continue
+
+            dl_start, dl_end, rel_start, rel_end = compute_section_range(start_sec, end_sec, pad=pad)
+            range_key = (round(dl_start, 2), round(dl_end, 2))
+            if range_key in downloaded_ranges:
+                segment_sources[key] = (downloaded_ranges[range_key], rel_start, rel_end)
+                continue
+
+            section_path = os.path.join(sections_dir, f"seg_{dl_start:.2f}_{dl_end:.2f}.mp4")
+            print(f"--- Downloading section [{dl_start:.2f}s -> {dl_end:.2f}s]...")
+            ok, rel_start, rel_end = download_youtube_section(
+                youtube_url, start_sec, end_sec, section_path, pad=pad
+            )
+            if ok:
+                downloaded_ranges[range_key] = section_path
+                segment_sources[key] = (section_path, rel_start, rel_end)
+            else:
+                try:
+                    title_for_dl = video_title or os.path.splitext(os.path.basename(video_path))[0]
+                    video_path = download_full_youtube_video(youtube_url, output_dir, title_for_dl)
+                    full_video_ready = os.path.exists(video_path)
+                    segment_sources[key] = (video_path, float(start_sec), float(end_sec))
+                except Exception as e:
+                    print(f"  [!] Full video fallback download failed: {e}")
+
+    return segment_sources, video_path
+
+def process_clips(json_path, video_path, output_dir="output", force_cpu=False, segment_sources=None):
     output_files = []
     gpu_available = check_gpu()
-    use_gpu = gpu_available and not force_cpu
+    use_gpu = (gpu_available or has_nvenc()) and not force_cpu
+    segment_sources = segment_sources or {}
 
     if not os.path.exists(json_path):
         print(f"Error: JSON file not found at '{json_path}'")
         return []
-    if not os.path.exists(video_path):
+    if not segment_sources and not os.path.exists(video_path):
         print(f"Error: Video file not found at '{video_path}'")
         return []
 
@@ -2205,18 +2367,24 @@ def process_clips(json_path, video_path, output_dir="output", force_cpu=False):
         print(f"  > Segments count: {len(segments)}")
 
         # Build codec flags
-        v_codec = "h264_nvenc" if use_gpu else "libx264"
-        v_quality = ["-cq", "23", "-preset", "p4"] if use_gpu else ["-crf", "23", "-preset", "veryfast"]
+        use_nvenc = use_gpu and has_nvenc()
+        v_codec = "h264_nvenc" if use_nvenc else "libx264"
+        v_quality = ["-cq", "23", "-preset", "p4", "-pix_fmt", "yuv420p"] if use_nvenc else ["-crf", "23", "-preset", "veryfast"]
 
         # If clip has only 1 segment, fast-seek directly
         if len(segments) == 1:
-            start_sec = segments[0]['start']
-            end_sec = segments[0]['end']
+            raw_start = segments[0]['start']
+            raw_end = segments[0]['end']
+            src_info = segment_sources.get(_segment_key(raw_start, raw_end))
+            if src_info:
+                seg_video_path, start_sec, end_sec = src_info
+            else:
+                seg_video_path, start_sec, end_sec = video_path, raw_start, raw_end
             cmd = [
                 "ffmpeg", "-y",
                 "-ss", str(start_sec),
                 "-to", str(end_sec),
-                "-i", video_path,
+                "-i", seg_video_path,
                 "-c:v", v_codec,
             ] + v_quality + [
                 "-c:a", "aac",
@@ -2225,14 +2393,14 @@ def process_clips(json_path, video_path, output_dir="output", force_cpu=False):
             ]
             print(f"  > Fast seeking ({start_sec}s -> {end_sec}s)... ", end="", flush=True)
             res = subprocess.run(cmd, capture_output=True, text=True)
-            if res.returncode != 0 and use_gpu:
+            if res.returncode != 0 and use_nvenc:
                 # CPU fallback
                 print("NVENC failed, using CPU libx264... ", end="", flush=True)
                 cmd_cpu = [
                     "ffmpeg", "-y",
                     "-ss", str(start_sec),
                     "-to", str(end_sec),
-                    "-i", video_path,
+                    "-i", seg_video_path,
                     "-c:v", "libx264", "-crf", "23", "-preset", "veryfast",
                     "-c:a", "aac",
                     "-movflags", "+faststart",
@@ -2256,16 +2424,49 @@ def process_clips(json_path, video_path, output_dir="output", force_cpu=False):
             for s_i, seg in enumerate(segments):
                 chunk_file = os.path.join(temp_dir, f"part_{s_i:03d}.mp4")
                 temp_chunks.append(chunk_file)
-                seg_cmd = [
-                    "ffmpeg", "-y",
-                    "-ss", str(seg['start']),
-                    "-to", str(seg['end']),
-                    "-i", video_path,
-                    "-c:v", "libx264", "-crf", "22", "-preset", "veryfast",
-                    "-c:a", "aac",
-                    chunk_file
-                ]
-                res_seg = subprocess.run(seg_cmd, capture_output=True, text=True)
+                raw_start = seg['start']
+                raw_end = seg['end']
+                src_info = segment_sources.get(_segment_key(raw_start, raw_end))
+                if src_info:
+                    seg_video_path, seg_start, seg_end = src_info
+                else:
+                    seg_video_path, seg_start, seg_end = video_path, raw_start, raw_end
+
+                if use_nvenc:
+                    seg_cmd = [
+                        "ffmpeg", "-y",
+                        "-ss", str(seg_start),
+                        "-to", str(seg_end),
+                        "-i", seg_video_path,
+                        "-c:v", "h264_nvenc", "-cq", "23", "-preset", "p4", "-pix_fmt", "yuv420p",
+                        "-c:a", "aac",
+                        chunk_file
+                    ]
+                    res_seg = subprocess.run(seg_cmd, capture_output=True, text=True)
+                    if res_seg.returncode != 0:
+                        print(f"  [!] NVENC failed on segment {s_i}, falling back to libx264...")
+                        seg_cmd_cpu = [
+                            "ffmpeg", "-y",
+                            "-ss", str(seg_start),
+                            "-to", str(seg_end),
+                            "-i", seg_video_path,
+                            "-c:v", "libx264", "-crf", "22", "-preset", "veryfast",
+                            "-c:a", "aac",
+                            chunk_file
+                        ]
+                        res_seg = subprocess.run(seg_cmd_cpu, capture_output=True, text=True)
+                else:
+                    seg_cmd = [
+                        "ffmpeg", "-y",
+                        "-ss", str(seg_start),
+                        "-to", str(seg_end),
+                        "-i", seg_video_path,
+                        "-c:v", "libx264", "-crf", "22", "-preset", "veryfast",
+                        "-c:a", "aac",
+                        chunk_file
+                    ]
+                    res_seg = subprocess.run(seg_cmd, capture_output=True, text=True)
+
                 if res_seg.returncode != 0:
                     print(f"Failed extracting segment {s_i}: {res_seg.stderr[-300:]}")
                     success = False
@@ -2314,7 +2515,29 @@ def process_clips(json_path, video_path, output_dir="output", force_cpu=False):
 
 """## Running"""
 
-output_files = process_clips(clips_json_path, video_file_path, output_base_path)
+segment_source_map = {}
+if SOURCE_TYPE == "youtube":
+    if clips_to_process and not os.path.exists(video_file_path):
+        yt_url = globals().get("youtube_video_url") or normalize_youtube_url(YOUTUBE_URL)
+        segment_source_map, video_file_path = prepare_segment_sources(
+            clips_to_process,
+            video_file_path,
+            output_base_path,
+            source_type=SOURCE_TYPE,
+            youtube_url=yt_url,
+            video_title=video_title,
+        )
+    elif not clips_to_process:
+        print("No clips in clips_to_process; skipping YouTube video download.")
+
+output_files = process_clips(
+    clips_json_path,
+    video_file_path,
+    output_base_path,
+    segment_sources=segment_source_map,
+)
+if segment_source_map:
+    shutil.rmtree(os.path.join(output_base_path, "_temp_sections"), ignore_errors=True)
 
 """## Uploads"""
 
@@ -2731,13 +2954,31 @@ def process_video_smart(input_path, output_path):
 
     final_clip = clip.fl(lambda gf, t: gf(t)[0:new_h, get_crop(t)[0]:get_crop(t)[2]], keep_duration=True)
 
-    final_clip.write_videofile(
-        output_path,
-        codec="libx264",
-        audio_codec="aac",
-        ffmpeg_params=['-pix_fmt', 'yuv420p'],
-        preset='veryfast'
-    )
+    if has_nvenc():
+        try:
+            final_clip.write_videofile(
+                output_path,
+                codec="h264_nvenc",
+                audio_codec="aac",
+                ffmpeg_params=["-cq", "23", "-preset", "p4", "-pix_fmt", "yuv420p"],
+            )
+        except Exception as e:
+            print(f"  [!] NVENC failed ({e}), falling back to libx264...")
+            final_clip.write_videofile(
+                output_path,
+                codec="libx264",
+                audio_codec="aac",
+                ffmpeg_params=['-pix_fmt', 'yuv420p'],
+                preset='veryfast'
+            )
+    else:
+        final_clip.write_videofile(
+            output_path,
+            codec="libx264",
+            audio_codec="aac",
+            ffmpeg_params=['-pix_fmt', 'yuv420p'],
+            preset='veryfast'
+        )
     print(f"  [+] Saved cropped video: {output_path}")
 
 # process_video_smart('/kaggle/input/video-podcast-samples/kerugian_300_milyar_skandal_akademi_crypto.mp4', 'output2.mp4')
@@ -2956,13 +3197,31 @@ def process_dynamic_podcast(input_path, output_path):
     final_video = concatenate_videoclips(clips_list)
 
     # Write output
-    final_video.write_videofile(
-        output_path,
-        codec="libx264",
-        audio_codec="aac",
-        ffmpeg_params=['-pix_fmt', 'yuv420p'],
-        preset='medium'
-    )
+    if has_nvenc():
+        try:
+            final_video.write_videofile(
+                output_path,
+                codec="h264_nvenc",
+                audio_codec="aac",
+                ffmpeg_params=["-cq", "23", "-preset", "p4", "-pix_fmt", "yuv420p"],
+            )
+        except Exception as e:
+            print(f"  [!] NVENC failed ({e}), falling back to libx264...")
+            final_video.write_videofile(
+                output_path,
+                codec="libx264",
+                audio_codec="aac",
+                ffmpeg_params=['-pix_fmt', 'yuv420p'],
+                preset='medium'
+            )
+    else:
+        final_video.write_videofile(
+            output_path,
+            codec="libx264",
+            audio_codec="aac",
+            ffmpeg_params=['-pix_fmt', 'yuv420p'],
+            preset='medium'
+        )
     print("Done!")
 
 # --- RUN IT ---
@@ -2991,25 +3250,6 @@ for i, clip_path in enumerate(output_files):
 print(f"\n✅ All {len(crop_files)} clips cropped to 9:16 vertical format!")
 
 # !cp '/content/drive/MyDrive/EXPERIMENT/ContentCreator/Clipping/Helpers/auto_vertical_reframe.py' auto_vertical_reframe.py
-
-# new methods
-for clip_path in output_files:
-    crop_path = clip_path.replace(".mp4", "_crop_2.mp4")
-    !python auto_vertical_reframe.py $clip_path \
-      -o $crop_path \
-      --detector-model yolov8n.pt \
-      --analysis-fps 3 \
-      --min-hold 3.0 \
-      --confidence-time 1.0 \
-      --single-zoom 1.0 \
-      --wide-zoom 1.0 \
-      --smoothing-tau 1.5 \
-      --zoom-tau 1.2 \
-      --hard-cut-ratio 0.18
-
-    crop_files.append(crop_path)
-
-uploader.process_files(crop_files)
 
 crop_files
 
@@ -3236,17 +3476,32 @@ def burn_subtitles(video_input, ass_path, video_output):
         # "eq=contrast=1.05:saturation=1.05,colorbalance=rm=0.03:bm=-0.03", #color grading
         "colorbalance=rs=-0.1:gs=0.0:bs=0.15:rm=-0.05:bm=0.1:rh=-0.02:bh=0.05, eq=contrast=1.05:saturation=1.05:gamma=1.02", #blue-ish color grad
     ]
-    cmd = [
+    base_cmd = [
         "ffmpeg", "-y",
         "-i", video_input,
         "-vf", ",".join(vf),
+    ]
+    tail_cmd = ["-c:a", "copy", video_output]
+
+    if has_nvenc():
+        nvenc_cmd = base_cmd + [
+            "-c:v", "h264_nvenc",
+            "-cq", "23",
+            "-preset", "p4",
+            "-pix_fmt", "yuv420p",
+        ] + tail_cmd
+        try:
+            subprocess.run(nvenc_cmd, check=True)
+            return
+        except subprocess.CalledProcessError as e:
+            print(f"  [!] NVENC failed in burn_subtitles ({e}), falling back to libx264...")
+
+    cpu_cmd = base_cmd + [
         "-c:v", "libx264",
         "-crf", "23",
         "-preset", "fast",
-        "-c:a", "copy",
-        video_output
-    ]
-    subprocess.run(cmd, check=True)
+    ] + tail_cmd
+    subprocess.run(cpu_cmd, check=True)
 
 # --- SUBTITLE CONFIGURATION ---
 subtitle_style = {
