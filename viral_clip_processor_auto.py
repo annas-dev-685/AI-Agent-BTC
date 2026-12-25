@@ -85,6 +85,40 @@ def normalize_youtube_url(youtube_url: str) -> str:
 import os
 import sys
 
+def _load_dotenv_file(env_path: str) -> bool:
+    """Load key=value pairs from a .env file into os.environ using setdefault."""
+    if not os.path.isfile(env_path):
+        return False
+    with open(env_path, "r", encoding="utf-8") as f:
+        for raw_line in f:
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key = key.strip()
+            value = value.strip()
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+                value = value[1:-1]
+            if key:
+                os.environ.setdefault(key, value)
+    return True
+
+
+def _get_secret(key: str, default=None, userdata_client=None):
+    """Look up a secret from os.environ first, falling back to Colab userdata."""
+    val = os.environ.get(key)
+    if val:
+        return val
+    if userdata_client is not None:
+        try:
+            val = userdata_client.get(key)
+            if val is not None:
+                return val
+        except Exception:
+            pass
+    return default
+
+
 # Detect Environment
 IS_KAGGLE = 'KAGGLE_KERNEL_RUN_TYPE' in os.environ
 IS_COLAB = 'google.colab' in sys.modules
@@ -115,6 +149,10 @@ if IS_KAGGLE:
         CLOUDINARY_CLOUD_NAME = ""
         CLOUDINARY_API_KEY = ""
         CLOUDINARY_API_SECRET = ""
+    try:
+        CLOUDINARY_FOLDER = user_secrets.get_secret("CLOUDINARY_FOLDER")
+    except Exception:
+        CLOUDINARY_FOLDER = ""
 
 elif IS_COLAB:
     print("Environment: Google Colab Detected")
@@ -123,42 +161,50 @@ elif IS_COLAB:
     base_drive_path = "/content/"
     input_path = "/content/"
 
-    # Load Secrets
-    from google.colab import userdata
-    CHAT_ID = userdata.get("TELEGRAM_CHAT_ID")
-    TOKEN = userdata.get("TELEGRAM_TOKEN")
-    gemini_api_key = userdata.get("GEMINI_API_KEY")
+    # Load .env file first (for headless colab CLI runs)
+    if _load_dotenv_file("/content/.env"):
+        print("Loaded secrets from /content/.env")
+
+    # Fallback to Colab userdata (for Colab UI runs)
     try:
-        MONGODB_URI = userdata.get("MONGODB_URI")
+        from google.colab import userdata as _colab_userdata
     except Exception:
-        MONGODB_URI = os.environ.get("MONGODB_URI", "")
-    try:
-        CLOUDINARY_CLOUD_NAME = userdata.get("CLOUDINARY_CLOUD_NAME")
-        CLOUDINARY_API_KEY = userdata.get("CLOUDINARY_API_KEY")
-        CLOUDINARY_API_SECRET = userdata.get("CLOUDINARY_API_SECRET")
-    except Exception:
-        CLOUDINARY_CLOUD_NAME = os.environ.get("CLOUDINARY_CLOUD_NAME", "")
-        CLOUDINARY_API_KEY = os.environ.get("CLOUDINARY_API_KEY", "")
-        CLOUDINARY_API_SECRET = os.environ.get("CLOUDINARY_API_SECRET", "")
+        _colab_userdata = None
+
+    CHAT_ID = _get_secret("TELEGRAM_CHAT_ID", default=None, userdata_client=_colab_userdata)
+    TOKEN = _get_secret("TELEGRAM_TOKEN", default=None, userdata_client=_colab_userdata)
+    gemini_api_key = _get_secret("GEMINI_API_KEY", default=None, userdata_client=_colab_userdata)
+    MONGODB_URI = _get_secret("MONGODB_URI", default="", userdata_client=_colab_userdata)
+    CLOUDINARY_CLOUD_NAME = _get_secret("CLOUDINARY_CLOUD_NAME", default="", userdata_client=_colab_userdata)
+    CLOUDINARY_API_KEY = _get_secret("CLOUDINARY_API_KEY", default="", userdata_client=_colab_userdata)
+    CLOUDINARY_API_SECRET = _get_secret("CLOUDINARY_API_SECRET", default="", userdata_client=_colab_userdata)
+    CLOUDINARY_FOLDER = _get_secret("CLOUDINARY_FOLDER", default="", userdata_client=_colab_userdata)
 
 else:
     print("Environment: Local/Other Detected")
     base_drive_path = "./"
     input_path = "./"
 
+    # Load local .env file if present
+    if _load_dotenv_file(".env"):
+        print("Loaded secrets from .env")
+
     # Load Secrets from standard OS environment variables
-    CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID")
-    TOKEN = os.environ.get("TELEGRAM_TOKEN")
-    gemini_api_key = os.environ.get("GEMINI_API_KEY")
-    MONGODB_URI = os.environ.get("MONGODB_URI", "")
-    CLOUDINARY_CLOUD_NAME = os.environ.get("CLOUDINARY_CLOUD_NAME", "")
-    CLOUDINARY_API_KEY = os.environ.get("CLOUDINARY_API_KEY", "")
-    CLOUDINARY_API_SECRET = os.environ.get("CLOUDINARY_API_SECRET", "")
+    CHAT_ID = _get_secret("TELEGRAM_CHAT_ID", default=None)
+    TOKEN = _get_secret("TELEGRAM_TOKEN", default=None)
+    gemini_api_key = _get_secret("GEMINI_API_KEY", default=None)
+    MONGODB_URI = _get_secret("MONGODB_URI", default="")
+    CLOUDINARY_CLOUD_NAME = _get_secret("CLOUDINARY_CLOUD_NAME", default="")
+    CLOUDINARY_API_KEY = _get_secret("CLOUDINARY_API_KEY", default="")
+    CLOUDINARY_API_SECRET = _get_secret("CLOUDINARY_API_SECRET", default="")
+    CLOUDINARY_FOLDER = _get_secret("CLOUDINARY_FOLDER", default="")
 
 # Expose Cloudinary credentials to the environment for FileUploader
-os.environ["CLOUDINARY_CLOUD_NAME"] = CLOUDINARY_CLOUD_NAME
-os.environ["CLOUDINARY_API_KEY"] = CLOUDINARY_API_KEY
-os.environ["CLOUDINARY_API_SECRET"] = CLOUDINARY_API_SECRET
+os.environ["CLOUDINARY_CLOUD_NAME"] = CLOUDINARY_CLOUD_NAME or ""
+os.environ["CLOUDINARY_API_KEY"] = CLOUDINARY_API_KEY or ""
+os.environ["CLOUDINARY_API_SECRET"] = CLOUDINARY_API_SECRET or ""
+if CLOUDINARY_FOLDER:
+    os.environ["CLOUDINARY_FOLDER"] = CLOUDINARY_FOLDER
 
 print("Secrets loaded:")
 print(f"  Telegram: {'✅' if TOKEN else '❌'}")
@@ -233,7 +279,7 @@ class FileUploader:
             return data["data"]["downloadPage"]
         raise Exception(f"GoFile error: {data.get('status')}")
 
-    def upload_to_cloudinary(self, file_path):
+    def upload_to_cloudinary(self, file_path, folder=None):
         """Uploads a file to Cloudinary and returns a secure direct URL.
 
         Requires CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY and CLOUDINARY_API_SECRET
@@ -243,13 +289,22 @@ class FileUploader:
             raise Exception("Cloudinary is not configured (set CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, CLOUDINARY_API_SECRET)")
         cfg = self.cloudinary_config
         upload_url = f"https://api.cloudinary.com/v1_1/{cfg['cloud_name']}/auto/upload"
-        folder = os.environ.get("CLOUDINARY_FOLDER", "viral_clips")
+        if not folder:
+            folder = os.environ.get("CLOUDINARY_FOLDER", "viral_clips")
+        ext = os.path.splitext(str(file_path))[1].lower()
+        mime_by_ext = {
+            ".jpg": "image/jpeg",
+            ".jpeg": "image/jpeg",
+            ".png": "image/png",
+            ".webp": "image/webp",
+        }
+        mime_type = mime_by_ext.get(ext, "video/mp4")
         with open(file_path, 'rb') as f:
             response = requests.post(
                 upload_url,
                 auth=(cfg["api_key"], cfg["api_secret"]),
                 data={"folder": folder},
-                files={"file": (os.path.basename(file_path), f, "video/mp4")},
+                files={"file": (os.path.basename(file_path), f, mime_type)},
                 timeout=300
             )
         response.raise_for_status()
@@ -370,6 +425,62 @@ class FileUploader:
             print(f"[+] Success: {file_name} link sent via GoFile.")
         except Exception as e:
             print(f"[-] Critical: Failed to upload {file_name} to both services. Error: {e}")
+
+def extract_random_thumbnail(video_path, output_jpg_path=None):
+    """Extract a single random JPG thumbnail frame from a video.
+
+    Uses ffprobe to read the duration, then picks a random timestamp between
+    15% and 85% of the duration (to avoid black intro/outro frames) and grabs
+    that frame with ffmpeg. Returns output_jpg_path on success, None on error.
+    """
+    import random
+    import subprocess
+    try:
+        if not video_path or not os.path.exists(video_path):
+            print(f"[!] Thumbnail skipped: video not found: {video_path}")
+            return None
+
+        probe_cmd = [
+            "ffprobe", "-v", "error",
+            "-show_entries", "format=duration",
+            "-of", "default=noprint_wrappers=1:nokey=1",
+            str(video_path),
+        ]
+        probe = subprocess.run(probe_cmd, capture_output=True, text=True, timeout=60)
+        raw_duration = (probe.stdout or "").strip().splitlines()
+        duration = 0.0
+        for line in raw_duration:
+            try:
+                duration = float(line.strip())
+                break
+            except (TypeError, ValueError):
+                continue
+        if duration <= 0:
+            print(f"[!] Thumbnail skipped: invalid duration for {video_path} ({probe.stdout!r} / {probe.stderr!r})")
+            return None
+
+        ts = round(random.uniform(duration * 0.15, duration * 0.85), 3)
+        if not output_jpg_path:
+            base, _ = os.path.splitext(str(video_path))
+            output_jpg_path = f"{base}_thumb.jpg"
+
+        ffmpeg_cmd = [
+            "ffmpeg", "-y",
+            "-ss", str(ts),
+            "-i", str(video_path),
+            "-vframes", "1",
+            "-q:v", "2",
+            str(output_jpg_path),
+        ]
+        subprocess.run(ffmpeg_cmd, capture_output=True, text=True, timeout=120)
+        if not os.path.exists(output_jpg_path) or os.path.getsize(output_jpg_path) == 0:
+            print(f"[!] Thumbnail extraction produced no file for {video_path}")
+            return None
+        return output_jpg_path
+    except Exception as e:
+        print(f"[!] extract_random_thumbnail failed for {video_path}: {e}")
+        return None
+
 
 print('uploader init')
 
@@ -2733,6 +2844,32 @@ else:
         print("\n☁️ Uploading clips to ephemeral 72h storage for DB archive...")
         ephemeral_links = uploader.upload_ephemeral_batch(final_output_files, expiry="72h")
 
+    # Extract + upload a random-frame thumbnail per clip (Cloudinary only)
+    thumbnail_links = {}
+    if uploader.cloudinary_config:
+        _thumb_folder = f"{os.environ.get('CLOUDINARY_FOLDER', 'viral_clips')}/thumbnails"
+        print(f"\n🖼️ Extracting and uploading thumbnails to Cloudinary folder '{_thumb_folder}'...")
+        for video_path in final_output_files:
+            if not video_path or not os.path.exists(video_path):
+                continue
+            try:
+                fname = os.path.basename(video_path)
+                thumb_path = extract_random_thumbnail(video_path)
+                if not thumb_path or not os.path.exists(thumb_path):
+                    print(f"  [!] No thumbnail produced for {fname}")
+                    continue
+                thumb_url = uploader.upload_to_cloudinary(thumb_path, folder=_thumb_folder)
+                if thumb_url:
+                    thumbnail_links[fname] = thumb_url
+                    print(f"  [+] Thumbnail uploaded for {fname}: {thumb_url}")
+                else:
+                    print(f"  [!] Thumbnail upload returned no URL for {fname}")
+            except Exception as e:
+                print(f"  [!] Thumbnail upload failed for {os.path.basename(video_path)}: {e}")
+        print(f"✅ Thumbnails uploaded: {len(thumbnail_links)}/{len(final_output_files)}")
+    else:
+        print("ℹ️ Cloudinary not configured; skipping thumbnail extraction/upload.")
+
 """## Generate Content Metadata"""
 
 print("="*50)
@@ -2877,6 +3014,7 @@ if 'current_alert_doc' in locals() and current_alert_doc and MONGODB_URI:
 
         links_map = ephemeral_links if 'ephemeral_links' in locals() else {}
         per_clip_meta = per_clip_metadata if 'per_clip_metadata' in locals() else {}
+        thumb_links = thumbnail_links if 'thumbnail_links' in locals() else {}
 
         def _safe_name(t):
             if 'sanitize_filename' in globals():
@@ -2904,6 +3042,8 @@ if 'current_alert_doc' in locals() and current_alert_doc and MONGODB_URI:
                     "caption": meta_info.get("caption", ""),
                     "hashtags": meta_info.get("hashtags", []),
                 }
+            if sub_fname in thumb_links:
+                enriched_entry["thumbnail_url"] = thumb_links[sub_fname]
             enriched_clips.append(enriched_entry)
 
         all_rendered = [os.path.basename(f) for f in glob.glob(f"{output_base_path}/*_crop_subtitle.mp4")]
@@ -2928,6 +3068,7 @@ if 'current_alert_doc' in locals() and current_alert_doc and MONGODB_URI:
         print(f"   Status          : {status_update['clipping_status']}")
         print(f"   Clips Archived  : {len(enriched_clips)} (with timestamps & metadata)")
         print(f"   Ephemeral Links : {len(links_map)} direct URL(s) saved")
+        print(f"   Thumbnails      : {len(thumb_links)} thumbnail URL(s) saved")
         print("=" * 65)
 
     except Exception as e:
